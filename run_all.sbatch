@@ -18,7 +18,9 @@ set -euo pipefail
 WORK=/scratch/$USER
 OVERLAY=$WORK/dream-env/dream.ext3
 SIF=/share/apps/images/cuda12.6.3-cudnn9.5.1-ubuntu22.04.5.sif
-DATASETS=${DATASETS:-/scratch/mom8702/finalproject_effai/DREAM/dream/datasets}
+# Searched in order: the shared datasets folder (ScienceQA, ChartQA, MathVista,
+# OCRBench-v2), then MMT-Bench and SEED-Bench-2 from prepare_benchmarks.sbatch.
+DATASETS=${DATASETS:-/scratch/mom8702/finalproject_effai/DREAM/dream/datasets $WORK/bench}
 
 singularity exec --nv --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
 source /ext3/env.sh
@@ -26,7 +28,7 @@ python -m dream.evaluation.eval_metrics "$@"
 ' _ \
   --base-model-path "$WORK/models/llava-v1.6-vicuna-7b-hf" \
   --ea-model-path "$WORK/models/DREAM-llava-v1.6-vicuna-7b" \
-  --datasets-dir "$DATASETS" \
+  --datasets-dir $DATASETS \
   --num-samples 50 \
   --out-dir "results/all-$SLURM_JOB_ID" \
   "$@"

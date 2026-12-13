@@ -52,18 +52,20 @@ BENCHMARK_FILES = {
     "chartqa": ["ChartQA/data/test-*.parquet", "ChartQA/**/test*.parquet"],
     "mathvista": ["MathVista/data/test-00001-of-00002*.parquet", "MathVista/**/test-*.parquet"],
     "ocrbench": ["OCRBench-v2/data/test-00000-of-00011*.parquet", "OCRBench*/**/test-*.parquet"],
-    "mmt": ["processed_data/test.jsonl", "**/processed_data/*test*.jsonl"],
+    # mmt.parquet / seed.parquet are written by prepare_benchmarks.py.
+    "mmt": ["processed_data/test.jsonl", "**/processed_data/*test*.jsonl", "mmt.parquet"],
     "seed": ["processed_seed_data/test.jsonl", "processed_seed_data/seed_test.jsonl",
-             "**/processed_seed_data/*test*.jsonl"],
+             "**/processed_seed_data/*test*.jsonl", "seed.parquet"],
 }
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
 
 
-def find_benchmarks(root, names):
-    """Return {name: (files, benchmark folder)} for the benchmarks found under root."""
+def find_benchmarks(roots, names):
+    """Return {name: (files, benchmark folder)} for the benchmarks found under the
+    roots; earlier roots and earlier patterns win."""
     found = {}
     for name in names:
-        for pattern in BENCHMARK_FILES[name]:
+        for root, pattern in ((r, p) for r in roots for p in BENCHMARK_FILES[name]):
             files = sorted(glob.glob(os.path.join(root, pattern), recursive=True))
             if files:
                 # The folder above data/ holds relative image paths (MathVista).
@@ -79,7 +81,8 @@ def parse_args():
     p.add_argument("--base-model-path", required=True, help="Local folder, not a Hugging Face ID")
     p.add_argument("--ea-model-path", required=True, help="Folder with the DREAM drafter weights")
     p.add_argument("--data-file", nargs="+", default=[SCIENCEQA_TEST])
-    p.add_argument("--datasets-dir", help="Folder with the benchmarks; overrides --data-file")
+    p.add_argument("--datasets-dir", nargs="+",
+                   help="Folders with the benchmarks, searched in order; overrides --data-file")
     p.add_argument("--benchmarks", nargs="+", default=list(BENCHMARK_FILES),
                    choices=list(BENCHMARK_FILES), help="Which to run with --datasets-dir")
     p.add_argument("--num-samples", type=int, default=100, help="Per data file")

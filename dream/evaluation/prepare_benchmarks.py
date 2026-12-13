@@ -12,7 +12,10 @@ Rows are taken only from the part of each benchmark that DREAM did not train on:
   seed                 cc3m single-image questions after the first 1,000, as in
                        dream/ge_data/train_test_split/seed_ge.py
 
-Needs internet; run it on a CPU node before the GPU job:
+Needs internet unless --local-dir already holds the raw files, at the paths
+the repo's split scripts use (test/mmt/MMT-Bench_ALL_MI.tsv,
+test/seed2/SEED-Bench_v2_level1_2_3.json and test/seed2/cc3m-image/ or
+cc3m-image.zip). Run it on a CPU node before the GPU job:
     python -m dream.evaluation.prepare_benchmarks --out-dir /scratch/$USER/bench --num-samples 60
 """
 import argparse
@@ -42,6 +45,7 @@ def parse_args():
     p.add_argument("--out-dir", required=True)
     p.add_argument("--num-samples", type=int, default=60, help="Rows per benchmark")
     p.add_argument("--benchmarks", nargs="+", default=BENCHMARKS, choices=BENCHMARKS)
+    p.add_argument("--local-dir", help="Folder with raw MMT-Bench / SEED-Bench-2 files to use before downloading")
     return p.parse_args()
 
 
@@ -54,8 +58,47 @@ def dream_split(n, train=1000, test=3000):
     return perm[test:test + train], perm[:test]
 
 
+LOCAL_DIR = None
+# Where the repo's split scripts keep the raw files, relative to the datasets folder.
+LOCAL_PATHS = {
+    "MMT-Bench_ALL_MI.tsv": "test/mmt/MMT-Bench_ALL_MI.tsv",
+    "SEED-Bench_v2_level1_2_3.json": "test/seed2/SEED-Bench_v2_level1_2_3.json",
+    "cc3m-image.zip": "test/seed2/cc3m-image.zip",
+}
+
+
+def local_file(filename):
+    if LOCAL_DIR and filename in LOCAL_PATHS:
+        path = os.path.join(LOCAL_DIR, LOCAL_PATHS[filename])
+        if os.path.exists(path):
+            return path
+    return None
+
+
 def download(repo, filename, revision=None):
+    path = local_file(filename)
+    if path:
+        print(f"using local {path}", flush=True)
+        return path
+    print(f"downloading {repo}/{filename}", flush=True)
     return hf_hub_download(repo, filename, repo_type="dataset", revision=revision)
+
+
+def cc3m_images():
+    """Map an image name, with or without extension, to a function returning its bytes."""
+    folder = os.path.join(LOCAL_DIR, "test/seed2/cc3m-image") if LOCAL_DIR else None
+    if folder and os.path.isdir(folder):
+        print(f"using local {folder}", flush=True)
+        entries = {f: os.path.join(folder, f) for f in os.listdir(folder)}
+        read = lambda path: open(path, "rb").read()
+    else:
+        archive = zipfile.ZipFile(download("AILab-CVC/SEED-Bench-2", "cc3m-image.zip"))
+        entries = {os.path.basename(n): n for n in archive.namelist() if not n.endswith("/")}
+        read = archive.read
+    names = {}
+    for base, where in entries.items():
+        names[base] = names[os.path.splitext(base)[0]] = (lambda w=where: read(w))
+    return names
 
 
 def parquet_split(repo, split, shards):
@@ -138,12 +181,7 @@ def mmt(n):
 
 def seed(n):
     questions = json.load(open(download("AILab-CVC/SEED-Bench-2", "SEED-Bench_v2_level1_2_3.json")))["questions"]
-    archive = zipfile.ZipFile(download("AILab-CVC/SEED-Bench-2", "cc3m-image.zip"))
-    names = {}
-    for name in archive.namelist():
-        base = os.path.basename(name)
-        names[base] = name
-        names[os.path.splitext(base)[0]] = name
+    names = cc3m_images()
     # seed_ge.py walks the questions in order and keeps those whose image
     # cc3m-image/<data_id> opens; its first 1,000 are training data.
     usable = [q for q in questions if isinstance(q["data_id"], str) and q["data_id"] in names]
@@ -151,7 +189,7 @@ def seed(n):
     out = []
     for i in np.random.RandomState(42).permutation(len(held_out)):
         q = held_out[i]
-        img = image_bytes(archive.read(names[q["data_id"]]))
+        img = image_bytes(names[q["data_id"]]())
         if img is None:
             continue
         out.append({"question": q["question"], "image": img, "text_first": True,
@@ -162,7 +200,9 @@ def seed(n):
 
 
 def main():
+    global LOCAL_DIR
     args = parse_args()
+    LOCAL_DIR = args.local_dir
     os.makedirs(args.out_dir, exist_ok=True)
     for name in args.benchmarks:
         rows = globals()[name](args.num_samples)
