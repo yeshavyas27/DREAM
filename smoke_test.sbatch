@@ -1,0 +1,31 @@
+#!/bin/bash
+#SBATCH --job-name=dream-smoke
+#SBATCH --partition=c12m85-a100-1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=48GB
+#SBATCH --time=00:45:00
+#SBATCH --output=dream-smoke-%j.out
+
+# Quick check before the full run: 2 short samples per benchmark, every setting
+# (AR, DREAM as released, keep 100/75/50/25% of image tokens). Submit from the
+# repo root:
+#   sbatch --account=<account> smoke_test.sbatch
+# DATASETS=/other/folder sbatch ... reads the benchmarks from somewhere else.
+set -euo pipefail
+
+WORK=/scratch/$USER
+OVERLAY=$WORK/dream-env/dream.ext3
+SIF=/share/apps/images/cuda12.6.3-cudnn9.5.1-ubuntu22.04.5.sif
+DATASETS=${DATASETS:-/scratch/mom8702/finalproject_effai/DREAM/dream/datasets}
+
+singularity exec --nv --overlay "$OVERLAY:ro" "$SIF" /bin/bash -c '
+source /ext3/env.sh
+python -m dream.evaluation.eval_metrics "$@"
+' _ \
+  --base-model-path "$WORK/models/llava-v1.6-vicuna-7b-hf" \
+  --ea-model-path "$WORK/models/DREAM-llava-v1.6-vicuna-7b" \
+  --datasets-dir "$DATASETS" \
+  --num-samples 2 --warmup 1 --max-new-tokens 64 \
+  --out-dir "results/smoke-$SLURM_JOB_ID" \
+  "$@"

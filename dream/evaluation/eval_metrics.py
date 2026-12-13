@@ -16,6 +16,10 @@ paper's Table 1.
         --ea-model-path /path/to/DREAM-llava-v1.6-vicuna-7b \
         --data-file bench/scienceqa.parquet bench/mmt.parquet
 
+--datasets-dir instead finds the six benchmarks in a folder laid out like the
+authors' (see BENCHMARK_FILES) and samples them as dream/evaluation/eval_llava.py
+did.
+
 --data-file accepts:
   * .parquet with `question` and `image` columns, and optionally `text_first`
     (files written by dream/evaluation/prepare_benchmarks.py)
@@ -24,6 +28,7 @@ paper's Table 1.
 """
 import argparse
 import base64
+import glob
 import io
 import json
 import os
@@ -40,12 +45,43 @@ SCIENCEQA_TEST = (
     "test-00000-of-00001-f0e719df791966ff.parquet"
 )
 
+# Where each benchmark's test data sits under --datasets-dir. The first pattern
+# matches the paths in eval_llava.py; the others are looser fallbacks.
+BENCHMARK_FILES = {
+    "scienceqa": ["ScienceQA/data/test-*.parquet", "ScienceQA/**/test*.parquet"],
+    "chartqa": ["ChartQA/data/test-*.parquet", "ChartQA/**/test*.parquet"],
+    "mathvista": ["MathVista/data/test-00001-of-00002*.parquet", "MathVista/**/test-*.parquet"],
+    "ocrbench": ["OCRBench-v2/data/test-00000-of-00011*.parquet", "OCRBench*/**/test-*.parquet"],
+    "mmt": ["processed_data/test.jsonl", "**/processed_data/*test*.jsonl"],
+    "seed": ["processed_seed_data/test.jsonl", "processed_seed_data/seed_test.jsonl",
+             "**/processed_seed_data/*test*.jsonl"],
+}
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+
+
+def find_benchmarks(root, names):
+    """Return {name: (files, benchmark folder)} for the benchmarks found under root."""
+    found = {}
+    for name in names:
+        for pattern in BENCHMARK_FILES[name]:
+            files = sorted(glob.glob(os.path.join(root, pattern), recursive=True))
+            if files:
+                # The folder above data/ holds relative image paths (MathVista).
+                folder = os.path.dirname(os.path.dirname(files[0]))
+                found[name] = (files, folder)
+                break
+        print(f"{name:<10} " + (", ".join(found[name][0]) if name in found else "NOT FOUND"), flush=True)
+    return found
+
 
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--base-model-path", required=True, help="Local folder, not a Hugging Face ID")
     p.add_argument("--ea-model-path", required=True, help="Folder with the DREAM drafter weights")
     p.add_argument("--data-file", nargs="+", default=[SCIENCEQA_TEST])
+    p.add_argument("--datasets-dir", help="Folder with the benchmarks; overrides --data-file")
+    p.add_argument("--benchmarks", nargs="+", default=list(BENCHMARK_FILES),
+                   choices=list(BENCHMARK_FILES), help="Which to run with --datasets-dir")
     p.add_argument("--num-samples", type=int, default=100, help="Per data file")
     p.add_argument("--warmup", type=int, default=3,
                    help="Extra samples from the first data file, run first and not counted")
@@ -75,18 +111,27 @@ def to_image(value):
     return value.convert("RGB")
 
 
-def load_samples(path, count):
-    kind = "parquet" if path.endswith(".parquet") else "json"
-    ds = load_dataset(kind, data_files=path, split="train")
+def load_samples(files, count):
+    kind = "parquet" if files[0].endswith(".parquet") else "json"
+    ds = load_dataset(kind, data_files=files, split="train")
     ds = ds.filter(lambda image: image is not None, input_columns="image")
     ds = ds.shuffle(seed=42)
     return ds.select(range(min(count, len(ds))))
 
 
+def row_image(row, folder):
+    """The row's image; MathVista stores a decoded copy or a path under its folder."""
+    value = row.get("decoded_image") or row["image"]
+    if isinstance(value, str) and value.lower().endswith(IMAGE_EXTS):
+        value = Image.open(os.path.join(folder, value))
+    return to_image(value)
+
+
 def to_messages(row):
     if "conversation" in row:
         return [row["conversation"][0]]
-    content = [{"type": "image"}, {"type": "text", "text": row["question"]}]
+    question = row["question"] if row.get("question") is not None else row["query"]
+    content = [{"type": "image"}, {"type": "text", "text": question}]
     if row.get("text_first"):
         content.reverse()
     return [{"role": "user", "content": content}]
@@ -156,6 +201,13 @@ def summarize(records, labels):
 def main():
     args = parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
+    if args.datasets_dir:
+        benchmarks = find_benchmarks(args.datasets_dir, args.benchmarks)
+        if not benchmarks:
+            raise SystemExit(f"No benchmark files found under {args.datasets_dir}")
+    else:
+        benchmarks = {os.path.splitext(os.path.basename(f))[0]: ([f], os.path.dirname(f))
+                      for f in args.data_file}
 
     model = EaModel.from_pretrained(
         base_model_path=args.base_model_path,
@@ -175,10 +227,9 @@ def main():
     settings += [(f"keep_{r}", r, False) for r in args.keep_ratios]
 
     results = {}
-    for n, path in enumerate(args.data_file):
-        name = os.path.splitext(os.path.basename(path))[0]
+    for n, (name, (files, folder)) in enumerate(benchmarks.items()):
         print(f"=== {name}", flush=True)
-        results[name] = evaluate(model, path, settings, args, args.warmup if n == 0 else 0,
+        results[name] = evaluate(model, files, folder, settings, args, args.warmup if n == 0 else 0,
                                  os.path.join(args.out_dir, name))
         print(table(results[name]), flush=True)
 
@@ -191,19 +242,19 @@ def main():
     print(overview(results, average, labels))
 
 
-def evaluate(model, path, settings, args, warmup, out_dir):
+def evaluate(model, files, folder, settings, args, warmup, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     eos_id = model.tokenizer.eos_token_id
-    samples = load_samples(path, args.num_samples + warmup)
+    samples = load_samples(files, args.num_samples + warmup)
     if len(samples) <= warmup:
-        raise SystemExit(f"Only {len(samples)} usable samples in {path}")
+        raise SystemExit(f"Only {len(samples)} usable samples in {files}")
 
     records = []
     with open(os.path.join(out_dir, "samples.jsonl"), "w") as f:
         for i, row in enumerate(samples):
             prompt = model.processor.apply_chat_template(to_messages(row), add_generation_prompt=True)
             inputs = model.processor(
-                images=to_image(row["image"]), text=prompt, return_tensors="pt"
+                images=row_image(row, folder), text=prompt, return_tensors="pt"
             ).to(args.device)
 
             ar = run(model.naive_generate, inputs, args, eos_id)
@@ -236,7 +287,7 @@ def evaluate(model, path, settings, args, warmup, out_dir):
 
     summary = summarize(records, [s[0] for s in settings])
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
-        json.dump({**summary, "data_file": path}, f, indent=2)
+        json.dump({**summary, "data_files": files}, f, indent=2)
     return summary
 
 
