@@ -229,72 +229,34 @@ def initialize_tree0(input_ids, model, past_key_values, logits_processor):
     #     return draft_tokens, retrieve_indices,tree_mask,tree_position_ids, hidden_states, token
     return draft_tokens, retrieve_indices,tree_mask,tree_position_ids, logits, hidden_state, sample_token
 
-from torch.nn.utils.rnn import pad_sequence
+def prune_image_tokens(input_ids, embeds, scores, image_token_id, keep_ratio):
+    """Visual token compression for the drafter (DREAM, Sec. 3.3).
 
-def prune_image_tokens(
-    input_ids: torch.LongTensor,      # [B, L]
-    embeds: torch.Tensor,             # [B, L, D]
-    scores: torch.Tensor,       # [B, H, Q, K]
-    image_token_id: int,
-    keep_ratio: float = 0.5,
-    start: int = None,
-    end: int = None,
-    pad_token_id: int = 0
-):
+    Keeps the image tokens that receive the most attention in the target's last
+    layer and every text token, in their original order. Batch size 1.
+
+    input_ids: [1, L]; embeds: [1, L, D]; scores: [1, L], the attention each
+    token receives, averaged over heads and queries.
     """
-    在 image token 上做 pruning，并同步处理 embeds：
-      - input_ids:    [B, L]
-      - embeds:       [B, L, D]
-      - attn_weights: [B, H, Q, K] (Q==K==L)
-      - image_token_id: 用于区分 image token 的特殊 id
-      - keep_ratio:   在 image token 中保留多少比例
-      - start,end:    可选，仅在 [start,end) 区间内做 pruning
-    返回：
-      new_input_ids: [B, L_new]
-      new_embeds:    [B, L_new, D]
-    """
-    B, L = input_ids.shape
-    D = embeds.size(-1)
-    device = input_ids.device
+    is_image = input_ids[0] == image_token_id
+    num_image = int(is_image.sum())
+    num_keep = max(1, int(num_image * keep_ratio))
+    if num_image == 0 or num_keep >= num_image:
+        return input_ids, embeds
+    image_scores = scores[0].float().masked_fill(~is_image, float("-inf"))
+    keep = ~is_image
+    keep[image_scores.topk(num_keep).indices] = True
+    return input_ids[:, keep], embeds[:, keep]
 
-    start = 0 if start is None else start
-    end = L if end is None else end
-
-    new_ids, new_embs = [], []
-    for b in range(B):
-        keep_mask = (input_ids[b] != image_token_id)
-
-        if start is not None and end is not None:
-            in_range = torch.zeros(L, dtype=torch.bool, device=device)
-            in_range[start:end] = True
-            drop_mask = (input_ids[b] == image_token_id) & in_range
-            keep_mask[drop_mask] = False
-
-            img_indices = drop_mask.nonzero(as_tuple=False).squeeze(1)
-            if img_indices.numel() > 0:
-                img_scores = scores[b, img_indices]
-                k = max(1, int(img_indices.numel() * keep_ratio))
-                topk_rel = torch.topk(img_scores, k, largest=True).indices
-                topk_idx = img_indices[topk_rel]
-                keep_mask[topk_idx] = True
-
-        new_ids.append (input_ids[b][keep_mask])
-        new_embs.append(embeds[b][keep_mask])
-
-    if B == 1:
-        new_input_ids = new_ids[0].unsqueeze(0)   # [1, L']
-        new_embeds    = new_embs[0].unsqueeze(0)  # [1, L', D]
-    else:
-        new_input_ids = pad_sequence(new_ids,  batch_first=True, padding_value=pad_token_id)  # [B, L_max]
-        new_embeds    = pad_sequence(new_embs, batch_first=True, padding_value=0.0)           # [B, L_max, D]
-
-    return new_input_ids, new_embeds
 
 def initialize_tree(input_ids, model, past_key_values, logits_processor, embed_model, pixel_values, image_sizes):
     input_embeds = embed_model(input_ids, pixel_values=pixel_values, image_sizes=image_sizes)
-    outputs, orig, hidden_states, scores = model(
-        inputs_embeds=input_embeds, past_key_values=past_key_values, output_orig=True, output_attan_score=True,
+    keep_ratio = getattr(model, "vtc_keep_ratio", 1.0)
+    compress = pixel_values is not None and keep_ratio < 1.0
+    outputs = model(
+        inputs_embeds=input_embeds, past_key_values=past_key_values, output_orig=True, output_attan_score=compress,
     )
+    orig, hidden_states = outputs[1], outputs[2]
 
     if logits_processor is not None:
         logits = orig[:, -1]
@@ -304,18 +266,28 @@ def initialize_tree(input_ids, model, past_key_values, logits_processor, embed_m
     else:
         token = torch.argmax(orig[:, -1])
         token = token[None, None]
-    
-    # draft_input_ids, draft_embeds = prune_image_tokens(input_ids=input_ids, embeds=input_embeds, scores=scores, image_token_id=32000)
+    token = token.to(input_ids.device)
 
-    draft_input_ids, draft_embeds = input_ids, input_embeds
+    # The drafter reads a compressed prompt; it still cross-attends to the
+    # target features of every prompt token (hidden_states), as in Eq. 1.
+    if compress:
+        draft_input_ids, draft_embeds = prune_image_tokens(
+            input_ids, input_embeds, outputs[3], embed_model.config.image_token_index, keep_ratio
+        )
+    else:
+        draft_input_ids, draft_embeds = input_ids, input_embeds
+    model.draft_prompt_len = draft_input_ids.shape[1]
 
-    draft_input_ids = torch.cat((draft_input_ids, token.to(input_ids.device)), dim=1)
-    
-    new_embeds = embed_model(token.to(embed_model.device))
-    input_embeds = torch.cat((draft_embeds, new_embeds), dim=1).to(input_embeds.device)
-    # Clone the output hidden states
-    
-    draft_tokens, retrieve_indices,tree_mask,tree_position_ids = model.ea_layer.topK_genrate(hidden_states, draft_input_ids, model.base_model.lm_head,logits_processor, input_embeds)
+    draft_embeds = torch.cat((draft_embeds, embed_model(token.to(embed_model.device))), dim=1)
+    draft_tokens, retrieve_indices,tree_mask,tree_position_ids = model.ea_layer.topK_genrate(
+        hidden_states, torch.cat((draft_input_ids, token), dim=1), model.base_model.lm_head, logits_processor, draft_embeds
+    )
+    # `token` is left out of draft_input_ids: update_inference_inputs appends it
+    # with the accepted candidates, which start with it. The released code kept
+    # it here too, so the drafter saw it twice; release_draft_ids restores that
+    # for comparison with the published model's behaviour.
+    if getattr(model, "release_draft_ids", False):
+        draft_input_ids = torch.cat((draft_input_ids, token), dim=1)
     return draft_input_ids, draft_tokens, retrieve_indices,tree_mask,tree_position_ids, orig, hidden_states, token
 
 

@@ -37,10 +37,13 @@ class EaModel(nn.Module):
             depth,
             top_k,
             threshold,
-            ea_layer_state_dict
+            ea_layer_state_dict,
+            vtc_keep_ratio=1.0,
     ):
 
         super().__init__()
+        # Fraction of image tokens the drafter sees (paper Sec. 3.3). 1.0 turns compression off.
+        self.vtc_keep_ratio = vtc_keep_ratio
         self.embed_model = base_model
         base_model = base_model.language_model
         self.base_model = base_model
@@ -118,6 +121,7 @@ class EaModel(nn.Module):
             depth=6,
             top_k=4,
             threshold=1.0,
+            vtc_keep_ratio=1.0,
             **kwargs,
     ):
         #assert Type=="LLaMA" or "Mixtral"
@@ -154,7 +158,8 @@ class EaModel(nn.Module):
             depth,
             top_k,
             threshold,
-            ea_layer_state_dict
+            ea_layer_state_dict,
+            vtc_keep_ratio,
         )
 
 
@@ -206,6 +211,8 @@ class EaModel(nn.Module):
                 past_key_values=past_key_values,
                 position_ids=position_ids,
                 output_attan_score=output_attan_score,
+                # The scores are only returned in the tuple form, as its last item.
+                return_dict=not output_attan_score,
             )
             if output_orig:
                 orig = self.base_model.lm_head(outputs[0])

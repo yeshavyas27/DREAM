@@ -9,6 +9,8 @@
 
 # Submit from the repo root. Extra arguments go to eval_metrics.py:
 #   sbatch --account=<account> run_eval.sbatch --num-samples 10
+# By default each sample runs AR, DREAM as released, and DREAM keeping 100/75/50/25%
+# of image tokens for the drafter. Pick other fractions with --keep-ratios.
 set -euo pipefail
 
 WORK=/scratch/$USER

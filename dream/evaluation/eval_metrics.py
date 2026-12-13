@@ -1,8 +1,13 @@
 """Measure DREAM speculative decoding against plain autoregressive decoding.
 
-Each prompt is generated twice with the same base model: one token at a time
-(AR) and with the DREAM drafter (SD). Results go to <out-dir>/summary.json and
-<out-dir>/samples.jsonl.
+Each prompt is generated with the same base model one token at a time (AR),
+then with the DREAM drafter (SD) in several settings:
+  * release     DREAM exactly as released (no compression, first token fed to
+                the drafter twice)
+  * keep_<r>    DREAM with that bug fixed, giving the drafter a fraction r of the
+                image tokens (visual token compression, paper Sec. 3.3);
+                keep_1.0 is no compression
+Results go to <out-dir>/summary.json and <out-dir>/samples.jsonl.
 
     python -m dream.evaluation.eval_metrics \
         --base-model-path /path/to/llava-v1.6-vicuna-7b-hf \
@@ -45,6 +50,10 @@ def parse_args():
     p.add_argument("--depth", type=int, default=8, help="Draft tree depth")
     p.add_argument("--topk", type=int, default=4, help="Branches per draft node")
     p.add_argument("--threshold", type=float, default=1.0)
+    p.add_argument("--keep-ratios", type=float, nargs="+", default=[1.0, 0.75, 0.5, 0.25],
+                   help="Fractions of image tokens given to the drafter; one SD run each")
+    p.add_argument("--no-release-baseline", action="store_true",
+                   help="Skip the run with the released code's behaviour")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--out-dir", default="results/dream_eval")
     return p.parse_args()
@@ -112,25 +121,29 @@ def run(generate, inputs, args, eos_id):
     }
 
 
-def summarize(records):
-    def total(mode, key):
-        return sum(r[mode][key] for r in records)
+def summarize(records, labels):
+    def total(get, key):
+        return sum(get(r)[key] for r in records)
 
-    def rate(mode, tokens, seconds):
-        return total(mode, tokens) / total(mode, seconds) if total(mode, seconds) else 0.0
+    def rate(get, tokens, seconds):
+        return total(get, tokens) / total(get, seconds) if total(get, seconds) else 0.0
 
-    ar, sd = rate("ar", "count", "time"), rate("sd", "count", "time")
-    ar_dec = rate("ar", "decode_tokens", "decode_time")
-    sd_dec = rate("sd", "decode_tokens", "decode_time")
-    return {
-        "samples": len(records),
-        "ar_tokens_per_sec": ar,
-        "sd_tokens_per_sec": sd,
-        "speedup_end_to_end": sd / ar,
-        "speedup_decode_only": sd_dec / ar_dec if ar_dec else None,
-        "tokens_per_step": total("sd", "raw_count") / total("sd", "steps"),
-        "exact_match_rate": sum(r["match"] for r in records) / len(records),
-    }
+    ar = lambda r: r["ar"]
+    ar_rate, ar_dec = rate(ar, "count", "time"), rate(ar, "decode_tokens", "decode_time")
+    summary = {"samples": len(records), "ar_tokens_per_sec": ar_rate, "sd": {}}
+    for label in labels:
+        sd = lambda r: r["sd"][label]
+        sd_rate, sd_dec = rate(sd, "count", "time"), rate(sd, "decode_tokens", "decode_time")
+        summary["sd"][label] = {
+            "sd_tokens_per_sec": sd_rate,
+            "speedup_end_to_end": sd_rate / ar_rate,
+            "speedup_decode_only": sd_dec / ar_dec if ar_dec else None,
+            # Average accepted length per round, the paper's tau.
+            "tokens_per_step": total(sd, "raw_count") / total(sd, "steps"),
+            "exact_match_rate": sum(sd(r)["match"] for r in records) / len(records),
+            "draft_prompt_fraction": total(sd, "draft_prompt_len") / total(sd, "prompt_len"),
+        }
+    return summary
 
 
 def main():
@@ -155,6 +168,10 @@ def main():
     if len(samples) <= args.warmup:
         raise SystemExit(f"Only {len(samples)} usable samples in {args.data_file}")
 
+    # (label, keep ratio, released behaviour)
+    settings = [] if args.no_release_baseline else [("release", 1.0, True)]
+    settings += [(f"keep_{r}", r, False) for r in args.keep_ratios]
+
     records = []
     with open(os.path.join(args.out_dir, "samples.jsonl"), "w") as f:
         for i, row in enumerate(samples):
@@ -164,29 +181,48 @@ def main():
             ).to(args.device)
 
             ar = run(model.naive_generate, inputs, args, eos_id)
-            sd = run(model.ea_generate, inputs, args, eos_id)
+            sds = {}
+            for label, ratio, release in settings:
+                model.vtc_keep_ratio, model.release_draft_ids = ratio, release
+                sds[label] = run(model.ea_generate, inputs, args, eos_id)
+                sds[label]["draft_prompt_len"] = model.draft_prompt_len
+                sds[label]["prompt_len"] = inputs.input_ids.shape[1]
             if i < args.warmup:
                 continue
 
-            record = {"id": i - args.warmup, "match": ar["tokens"] == sd["tokens"]}
-            for name, result in (("ar", ar), ("sd", sd)):
+            def describe(result):
                 tokens = result.pop("tokens")
-                record[name] = {
-                    **result,
-                    "count": len(tokens),
-                    "text": model.tokenizer.decode(tokens, skip_special_tokens=True),
-                }
+                return {**result, "count": len(tokens),
+                        "text": model.tokenizer.decode(tokens, skip_special_tokens=True)}
+
+            record = {"id": i - args.warmup, "sd": {}}
+            for key, sd in sds.items():
+                match = sd["tokens"] == ar["tokens"]
+                record["sd"][key] = {**describe(sd), "match": match}
+            record["ar"] = describe(ar)
             records.append(record)
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
             f.flush()
-            print(f"[{len(records)}/{len(samples) - args.warmup}] "
-                  f"AR {ar['time']:.2f}s  SD {sd['time']:.2f}s  "
-                  f"tokens/step {sd['raw_count'] / sd['steps']:.2f}", flush=True)
+            line = "  ".join(f"{k}: {v['time']:.2f}s tau {v['raw_count'] / v['steps']:.2f}"
+                             for k, v in record["sd"].items())
+            print(f"[{len(records)}/{len(samples) - args.warmup}] AR {ar['time']:.2f}s  {line}",
+                  flush=True)
 
-    summary = {**summarize(records), "config": vars(args)}
+    summary = {**summarize(records, [s[0] for s in settings]), "config": vars(args)}
     with open(os.path.join(args.out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     print(json.dumps(summary, indent=2))
+    print(table(summary))
+
+
+def table(summary):
+    rows = [f"AR: {summary['ar_tokens_per_sec']:.1f} tokens/s over {summary['samples']} samples",
+            f"{'setting':<12}{'speedup':>9}{'tau':>7}{'tok/s':>8}{'match':>7}{'draft prompt':>14}"]
+    for label, m in summary["sd"].items():
+        rows.append(f"{label:<12}{m['speedup_end_to_end']:>8.2f}x{m['tokens_per_step']:>7.2f}"
+                    f"{m['sd_tokens_per_sec']:>8.1f}{m['exact_match_rate']:>7.0%}"
+                    f"{m['draft_prompt_fraction']:>14.0%}")
+    return "\n".join(rows)
 
 
 if __name__ == "__main__":

@@ -1065,7 +1065,8 @@ class LlamaModel(LlamaPreTrainedModel):
                     past_key_value=past_key_value,
                     output_attentions=output_attentions,
                     use_cache=use_cache,
-                    output_attan_score=output_attan_score,
+                    # Only the last layer's scores are used, so skip the rest.
+                    output_attan_score=output_attan_score and idx == len(self.layers) - 1,
                 )
 
             hidden_states = layer_outputs[0]
