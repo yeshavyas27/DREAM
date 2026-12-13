@@ -7,14 +7,18 @@ then with the DREAM drafter (SD) in several settings:
   * keep_<r>    DREAM with that bug fixed, giving the drafter a fraction r of the
                 image tokens (visual token compression, paper Sec. 3.3);
                 keep_1.0 is no compression
-Results go to <out-dir>/summary.json and <out-dir>/samples.jsonl.
+Each data file gets <out-dir>/<file name>/summary.json and samples.jsonl;
+<out-dir>/summary.json holds all of them and the average over files, as in the
+paper's Table 1.
 
     python -m dream.evaluation.eval_metrics \
         --base-model-path /path/to/llava-v1.6-vicuna-7b-hf \
-        --ea-model-path /path/to/DREAM-llava-v1.6-vicuna-7b
+        --ea-model-path /path/to/DREAM-llava-v1.6-vicuna-7b \
+        --data-file bench/scienceqa.parquet bench/mmt.parquet
 
 --data-file accepts:
-  * .parquet with `question` and `image` columns (ScienceQA, ChartQA, OCRBench)
+  * .parquet with `question` and `image` columns, and optionally `text_first`
+    (files written by dream/evaluation/prepare_benchmarks.py)
   * .jsonl with `conversation` and base64 `image` (MMT-Bench / SEED splits made
     by dream/ge_data/train_test_split)
 """
@@ -41,9 +45,10 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--base-model-path", required=True, help="Local folder, not a Hugging Face ID")
     p.add_argument("--ea-model-path", required=True, help="Folder with the DREAM drafter weights")
-    p.add_argument("--data-file", default=SCIENCEQA_TEST)
-    p.add_argument("--num-samples", type=int, default=100)
-    p.add_argument("--warmup", type=int, default=3, help="Extra samples run first and not counted")
+    p.add_argument("--data-file", nargs="+", default=[SCIENCEQA_TEST])
+    p.add_argument("--num-samples", type=int, default=100, help="Per data file")
+    p.add_argument("--warmup", type=int, default=3,
+                   help="Extra samples from the first data file, run first and not counted")
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--total-token", type=int, default=60, help="Draft tree size")
@@ -60,9 +65,11 @@ def parse_args():
 
 
 def to_image(value):
-    """Accept a PIL image, a {'bytes': ...} record or a base64 string."""
+    """Accept a PIL image, encoded bytes, a {'bytes': ...} record or a base64 string."""
     if isinstance(value, dict):
-        value = Image.open(io.BytesIO(value["bytes"]))
+        value = value["bytes"]
+    if isinstance(value, bytes):
+        value = Image.open(io.BytesIO(value))
     elif isinstance(value, str):
         value = Image.open(io.BytesIO(base64.b64decode(value.replace("\n", "") + "===")))
     return value.convert("RGB")
@@ -79,10 +86,10 @@ def load_samples(path, count):
 def to_messages(row):
     if "conversation" in row:
         return [row["conversation"][0]]
-    return [{"role": "user", "content": [
-        {"type": "image"},
-        {"type": "text", "text": row["question"]},
-    ]}]
+    content = [{"type": "image"}, {"type": "text", "text": row["question"]}]
+    if row.get("text_first"):
+        content.reverse()
+    return [{"role": "user", "content": content}]
 
 
 def sync(device):
@@ -162,18 +169,37 @@ def main():
         device_map=args.device,
     )
     model.eval()
-    eos_id = model.tokenizer.eos_token_id
-
-    samples = load_samples(args.data_file, args.num_samples + args.warmup)
-    if len(samples) <= args.warmup:
-        raise SystemExit(f"Only {len(samples)} usable samples in {args.data_file}")
 
     # (label, keep ratio, released behaviour)
     settings = [] if args.no_release_baseline else [("release", 1.0, True)]
     settings += [(f"keep_{r}", r, False) for r in args.keep_ratios]
 
+    results = {}
+    for n, path in enumerate(args.data_file):
+        name = os.path.splitext(os.path.basename(path))[0]
+        print(f"=== {name}", flush=True)
+        results[name] = evaluate(model, path, settings, args, args.warmup if n == 0 else 0,
+                                 os.path.join(args.out_dir, name))
+        print(table(results[name]), flush=True)
+
+    labels = [s[0] for s in settings]
+    average = {label: {key: sum(r["sd"][label][key] for r in results.values()) / len(results)
+                       for key in ("speedup_end_to_end", "tokens_per_step")}
+               for label in labels}
+    with open(os.path.join(args.out_dir, "summary.json"), "w") as f:
+        json.dump({"benchmarks": results, "average": average, "config": vars(args)}, f, indent=2)
+    print(overview(results, average, labels))
+
+
+def evaluate(model, path, settings, args, warmup, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    eos_id = model.tokenizer.eos_token_id
+    samples = load_samples(path, args.num_samples + warmup)
+    if len(samples) <= warmup:
+        raise SystemExit(f"Only {len(samples)} usable samples in {path}")
+
     records = []
-    with open(os.path.join(args.out_dir, "samples.jsonl"), "w") as f:
+    with open(os.path.join(out_dir, "samples.jsonl"), "w") as f:
         for i, row in enumerate(samples):
             prompt = model.processor.apply_chat_template(to_messages(row), add_generation_prompt=True)
             inputs = model.processor(
@@ -187,7 +213,7 @@ def main():
                 sds[label] = run(model.ea_generate, inputs, args, eos_id)
                 sds[label]["draft_prompt_len"] = model.draft_prompt_len
                 sds[label]["prompt_len"] = inputs.input_ids.shape[1]
-            if i < args.warmup:
+            if i < warmup:
                 continue
 
             def describe(result):
@@ -195,7 +221,7 @@ def main():
                 return {**result, "count": len(tokens),
                         "text": model.tokenizer.decode(tokens, skip_special_tokens=True)}
 
-            record = {"id": i - args.warmup, "sd": {}}
+            record = {"id": i - warmup, "sd": {}}
             for key, sd in sds.items():
                 match = sd["tokens"] == ar["tokens"]
                 record["sd"][key] = {**describe(sd), "match": match}
@@ -205,14 +231,25 @@ def main():
             f.flush()
             line = "  ".join(f"{k}: {v['time']:.2f}s tau {v['raw_count'] / v['steps']:.2f}"
                              for k, v in record["sd"].items())
-            print(f"[{len(records)}/{len(samples) - args.warmup}] AR {ar['time']:.2f}s  {line}",
+            print(f"[{len(records)}/{len(samples) - warmup}] AR {ar['time']:.2f}s  {line}",
                   flush=True)
 
-    summary = {**summarize(records, [s[0] for s in settings]), "config": vars(args)}
-    with open(os.path.join(args.out_dir, "summary.json"), "w") as f:
-        json.dump(summary, f, indent=2)
-    print(json.dumps(summary, indent=2))
-    print(table(summary))
+    summary = summarize(records, [s[0] for s in settings])
+    with open(os.path.join(out_dir, "summary.json"), "w") as f:
+        json.dump({**summary, "data_file": path}, f, indent=2)
+    return summary
+
+
+def overview(results, average, labels):
+    """Speedup and tau per benchmark and setting, laid out like the paper's Table 1."""
+    names = list(results)
+    head = f"{'setting':<12}" + "".join(f"{n[:11]:>14}" for n in names) + f"{'average':>14}"
+    rows = ["Speedup / tau", head]
+    for label in labels:
+        cells = [results[n]["sd"][label] for n in names] + [average[label]]
+        rows.append(f"{label:<12}" + "".join(
+            f"{c['speedup_end_to_end']:>8.2f}x{c['tokens_per_step']:>5.2f}" for c in cells))
+    return "\n".join(rows)
 
 
 def table(summary):
